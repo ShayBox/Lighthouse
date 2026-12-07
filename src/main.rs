@@ -66,42 +66,62 @@ async fn main() -> Result<(), Error> {
         return Err(Error::Message(String::from("No Bluetooth adapters found")));
     }
 
-    for adapter in &adapters {
-        let info = lighthouse::adapter_info(adapter).await?;
-        info!("Starting scan on {info}...");
+    let mut joinset = tokio::task::JoinSet::new();
+    for adapter in adapters {
+        let bsids = args.bsid.clone();
+        joinset.spawn(async move {
+            let info = lighthouse::adapter_info(&adapter).await?;
+            info!("Starting scan on {info}...");
 
-        let peripherals = lighthouse::scan_peripherals_until(
-            adapter,
-            Duration::from_secs(args.timeout),
-            |peripherals| {
-                all_requested_targets_found(peripherals, &args.bsid)
-            },
-        )
-        .await?;
+            let peripherals = lighthouse::scan_peripherals_until(
+                &adapter,
+                Duration::from_secs(args.timeout),
+                |peripherals| all_requested_targets_found(peripherals, &bsids),
+            )
+            .await?;
 
+            Ok::<_, Error>((adapter, peripherals))
+        });
+    }
+
+    let mut found = Vec::new();
+    for result in joinset.join_all().await {
+        found.push(result?);
+    }
+
+    let mut joinset = tokio::task::JoinSet::new();
+    for (adapter, peripherals) in found {
         if peripherals.is_empty() {
             return Err(Error::Message(String::from(
                 "->>> BLE peripheral devices were not found. Exiting...",
             )));
         }
+        for peripheral in peripherals {
+            let adapter = adapter.clone();
+            let bsids = args.bsid.clone();
+            joinset.spawn(async move {
+                let peripheral_id_str = peripheral.id.to_string();
+                info!("Found '{}' [{}]", peripheral.name, peripheral_id_str);
 
-        for peripheral in &peripherals {
-            let peripheral_id_str = peripheral.id.to_string();
-            info!("Found '{}' [{}]", peripheral.name, peripheral_id_str);
-
-            if let Some(desc) = process_peripheral(
-                adapter,
-                peripheral,
-                &action,
-                &args.bsid,
-                args.retries.max(1),
-                Duration::from_secs(args.retry_delay),
-            )
-            .await?
-            {
-                info!("{desc}");
-            }
+                if let Some(desc) = process_peripheral(
+                    &adapter,
+                    &peripheral,
+                    &action,
+                    &bsids,
+                    args.retries,
+                    Duration::from_secs(args.retry_delay),
+                )
+                .await?
+                {
+                    info!("{desc}");
+                }
+                Ok::<(), Error>(())
+            });
         }
+    }
+
+    for result in joinset.join_all().await {
+        result?;
     }
 
     Ok(())
