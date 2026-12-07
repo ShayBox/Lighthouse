@@ -31,6 +31,7 @@
           src = ./.;
           inherit nativeBuildInputs;
           inherit buildInputs;
+          meta.mainProgram = "lighthouse";
           cargoBuildOptions =
             existing:
             existing
