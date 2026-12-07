@@ -20,9 +20,25 @@
           allowUnfree = true;
         };
         naersk-lib = pkgs.callPackage naersk { };
+        nativeBuildInputs = with pkgs; [
+          pkg-config
+          makeBinaryWrapper
+        ];
+        buildInputs = with pkgs; [ dbus ];
       in
       {
-        defaultPackage = naersk-lib.buildPackage ./.;
+        packages.default = naersk-lib.buildPackage {
+          src = ./.;
+          inherit nativeBuildInputs;
+          inherit buildInputs;
+          cargoBuildOptions =
+            existing:
+            existing
+            ++ [
+              "--features"
+              "cli"
+            ];
+        };
         devShell =
           with pkgs;
           mkShell rec {
@@ -31,11 +47,10 @@
               rustc
               rustfmt
               pre-commit
-              pkg-config
-              dbus
               rustPackages.clippy
               rust-analyzer
-            ];
+            ]
+            ++ buildInputs;
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath buildInputs;
             RUST_SRC_PATH = rustPlatform.rustLibSrc;
           };
