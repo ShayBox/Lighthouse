@@ -193,6 +193,7 @@ pub fn normalize_peripheral_id(peripheral_id: &str) -> String {
 /// * `bsid` - An 8-character hex BSID (e.g., "aabbccdd")
 ///
 /// # Errors
+/// Returns `Error::Message` if the BSID is not 8 characters.
 /// Returns `Error::Std` if the BSID contains invalid hex characters.
 /// Returns `Error::InvalidState` if STANDBY is used with V1 (V1 only supports ON/OFF).
 pub fn v1_command(state: &State, bsid: &str) -> Result<Vec<u8>, Error> {
@@ -202,22 +203,46 @@ pub fn v1_command(state: &State, bsid: &str) -> Result<Vec<u8>, Error> {
         ));
     }
 
+    match state {
+        State::Off => v1_bytes(bsid, 0x02, 0x0001),
+        State::On => v1_bytes(bsid, 0x00, 0x0000),
+        State::Standby => unreachable!(),
+    }
+}
+
+/// The 20 byte V1 power frame: `12 <mode> <timeout big-endian> <BSID little-endian> 00 * 12`.
+///
+/// The second byte is the mode (`0x00` wake and disable power management, `0x01` enable power
+/// management, `0x02` sleep), the two after it the station's own sleep timeout in seconds.
+fn v1_bytes(bsid: &str, mode: u8, timeout: u16) -> Result<Vec<u8>, Error> {
+    if bsid.len() != 8 {
+        return Err(Error::Message(format!(
+            "V1 needs an 8 character BSID, got {bsid:?}"
+        )));
+    }
+
     let aa = u8::from_str_radix(&bsid[0..2], 16).map_err(Error::Std)?;
     let bb = u8::from_str_radix(&bsid[2..4], 16).map_err(Error::Std)?;
     let cc = u8::from_str_radix(&bsid[4..6], 16).map_err(Error::Std)?;
     let dd = u8::from_str_radix(&bsid[6..8], 16).map_err(Error::Std)?;
+    let [hi, lo] = timeout.to_be_bytes();
 
-    match state {
-        State::Off => Ok(vec![
-            0x12, 0x02, 0x00, 0x01, dd, cc, bb, aa, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00,
-        ]),
-        State::On => Ok(vec![
-            0x12, 0x00, 0x00, 0x00, dd, cc, bb, aa, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00,
-        ]),
-        State::Standby => unreachable!(),
-    }
+    let mut cmd = vec![0x12, mode, hi, lo, dd, cc, bb, aa];
+    cmd.resize(20, 0x00);
+    Ok(cmd)
+}
+
+/// Generates the V1 command that enables power management (`0x1201`, and with it a 60 s timeout).
+///
+/// A 1.0 station ignores the sleep command [`v1_command`] builds while its power management is
+/// off, and that is exactly the state the wake command (`0x1200`) leaves it in: turning a station
+/// on over Bluetooth and later telling it to sleep needs this command in between, or the station
+/// reads the sleep command, keeps running, and reports nothing wrong.
+///
+/// # Errors
+/// Returns `Error::Message` if the BSID is not 8 characters, `Error::Std` if it is not hex.
+pub fn v1_enable_power_management(bsid: &str) -> Result<Vec<u8>, Error> {
+    v1_bytes(bsid, 0x01, 0x0000)
 }
 
 /// Generates a V2 base station command.
@@ -344,6 +369,25 @@ pub async fn process_peripheral(
     };
     let (cmd, uuid) = version.command(action, bsid_for_cmd)?;
 
+    // A 1.0 station only honours the sleep command while its power management is on, and the wake
+    // command leaves it off: without enabling it here, "off" reads as success and the station keeps
+    // running.
+    if version == BaseStationVersion::V1
+        && matches!(action, Action::State(State::Off))
+        && let Some(bsid) = bsid_for_cmd
+    {
+        let enable = v1_enable_power_management(bsid)?;
+        write_with_retries(
+            adapter,
+            peripheral,
+            &enable,
+            uuid,
+            retries.max(1),
+            retry_delay,
+        )
+        .await?;
+    }
+
     write_with_retries(adapter, peripheral, &cmd, uuid, retries.max(1), retry_delay).await?;
 
     Ok(Some(format!(
@@ -378,7 +422,59 @@ pub fn all_requested_targets_found(peripherals: &[DiscoveredPeripheral], bsids: 
     })
 }
 
+/// How long a discovery refresh keeps scanning for a peripheral to come back to the adapter's list.
+pub const DISCOVERY_REFRESH: Duration = Duration::from_secs(6);
+
+/// The shortest a refresh scans even when the peripheral is still listed: what has to come back is
+/// not the adapter's entry (that stays) but the stack's ability to resolve the address, which only
+/// fresh advertisements restore.
+const DISCOVERY_MIN: Duration = Duration::from_secs(2);
+
+/// How often a refresh asks whether the peripheral is back, before the scan is stopped.
+const DISCOVERY_POLL: Duration = Duration::from_millis(250);
+
+
+/// Whether a failure is about the peripheral's address rather than about the peripheral itself.
+///
+/// Windows resolves a Bluetooth LE device by address only while its stack still has that device
+/// from a recent advertisement. A peripheral discovered minutes ago, and one that went to sleep and
+/// came back, stays listed by `Adapter::peripheral` while `connect` fails with `DeviceNotFound`, and
+/// a link that drops mid-connect reports `NotConnected`. Both are worth a fresh scan and another
+/// attempt; a write the device refused is not.
+#[must_use]
+pub fn address_level_failure(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Btle(btleplug::Error::DeviceNotFound | btleplug::Error::NotConnected)
+    )
+}
+
+/// Starts a scan so the Bluetooth stack can resolve a peripheral's address again, and keeps it
+/// running until the peripheral is back in the adapter's list (or [`DISCOVERY_REFRESH`] passes)
+/// while its advertisements arrive.
+///
+/// Returns `true` when this call started the scan, so the caller stops it afterwards; `false` when
+/// a scan was already running (a caller's own, which is left alone).
+async fn start_discovery_refresh(adapter: &Adapter, id: &PeripheralId) -> bool {
+    if adapter.start_scan(ScanFilter::default()).await.is_err() {
+        return false;
+    }
+    let started = time::Instant::now();
+    let deadline = started + DISCOVERY_REFRESH;
+    while time::Instant::now() < deadline {
+        if started.elapsed() >= DISCOVERY_MIN && adapter.peripheral(id).await.is_ok() {
+            break;
+        }
+        time::sleep(DISCOVERY_POLL).await;
+    }
+    true
+}
+
 /// Writes data to a peripheral with retry logic.
+///
+/// An attempt that fails because the stack lost the peripheral (`DeviceNotFound`, `NotConnected`)
+/// refreshes discovery before the next one: on Windows that is what turns a stale address into a
+/// connectable one again, which is why `reconnect`ing alone, without scanning, keeps failing.
 ///
 /// # Arguments
 /// * `adapter` - The Bluetooth adapter
@@ -389,7 +485,7 @@ pub fn all_requested_targets_found(peripherals: &[DiscoveredPeripheral], bsids: 
 /// * `retry_delay` - Delay between failed attempts
 ///
 /// # Errors
-/// Returns `Error::WriteAllFailed` if all retry attempts fail.
+/// Returns the last attempt's error if all retry attempts fail.
 pub async fn write_with_retries(
     adapter: &Adapter,
     peripheral: &DiscoveredPeripheral,
@@ -398,21 +494,35 @@ pub async fn write_with_retries(
     retries: u32,
     retry_delay: Duration,
 ) -> Result<(), Error> {
-    for attempt in 1..=retries {
+    let attempts = retries.max(1);
+    let mut scanning = false;
+    for attempt in 1..=attempts {
         match write(adapter, &peripheral.id, cmd, uuid).await {
-            Ok(()) => return Ok(()),
-            Err(error) if attempt == retries => return Err(error),
-            #[allow(unused_variables)]
+            Ok(()) => {
+                if scanning {
+                    let _ = adapter.stop_scan().await;
+                }
+                return Ok(());
+            }
             Err(error) => {
+                if attempt == attempts {
+                    if scanning {
+                        let _ = adapter.stop_scan().await;
+                    }
+                    return Err(error);
+                }
                 #[cfg(feature = "log")]
                 tracing::warn!(
                     attempt,
-                    retries,
+                    retries = attempts,
                     name = %peripheral.name,
                     id = %peripheral.id,
                     %error,
                     "Write attempt failed"
                 );
+                if address_level_failure(&error) {
+                    scanning |= start_discovery_refresh(adapter, &peripheral.id).await;
+                }
                 time::sleep(retry_delay).await;
             }
         }
@@ -431,6 +541,7 @@ pub struct DiscoveredPeripheral {
 pub enum Error {
     #[error("Bluetooth error: {0}")]
     Btle(#[from] btleplug::Error),
+
 
     #[error("Parse error: {0}")]
     Std(#[from] std::num::ParseIntError),
@@ -530,7 +641,10 @@ async fn discovered_peripherals(adapter: &Adapter) -> Result<Vec<DiscoveredPerip
 /// # Write to a device
 ///
 /// # Errors
-/// Will return `Err` if connection, service discovery, or write fails.
+/// Will return `Err` if connection, service discovery, or write fails. The Bluetooth stack's own
+/// error is kept rather than replaced by a generic message: a peripheral the stack has lost reports
+/// `Bluetooth error: Device not found`, which is what callers show to users, and what
+/// [`address_level_failure`] looks at to decide whether a discovery refresh can help.
 pub async fn write(
     adapter: &Adapter,
     id: &PeripheralId,
@@ -539,37 +653,32 @@ pub async fn write(
 ) -> Result<(), Error> {
     let peripheral = adapter.peripheral(id).await.map_err(Error::Btle)?;
 
-    if peripheral.connect().await.map_err(Error::Btle).is_err() {
-        return Err(Error::Message(String::from("Failed to connect")));
+    peripheral.connect().await.map_err(Error::Btle)?;
+
+    if let Err(error) = peripheral.discover_services().await {
+        let _ = peripheral.disconnect().await;
+        return Err(Error::Btle(error));
     }
 
-    if peripheral
-        .discover_services()
-        .await
-        .map_err(Error::Btle)
-        .is_err()
-    {
-        peripheral.disconnect().await.map_err(Error::Btle)?;
-        return Err(Error::Message(String::from("Failed to scan")));
-    }
-
-    let characteristic = peripheral
+    let Some(characteristic) = peripheral
         .characteristics()
         .into_iter()
-        .find(|c| c.uuid == uuid);
+        .find(|c| c.uuid == uuid)
+    else {
+        let _ = peripheral.disconnect().await;
+        return Err(Error::Message(format!("Characteristic not found: {uuid}")));
+    };
 
-    if let Some(characteristic) = characteristic
-        && peripheral
-            .write(&characteristic, data, WriteType::WithoutResponse)
-            .await
-            .map_err(Error::Btle)
-            .is_err()
-    {
-        return Err(Error::Message(String::from("Failed to write")));
-    }
-
+    // The connection is given back in every case: a station serves one connection at a time, so a
+    // failed write would otherwise leave it held until this process ends.
+    let written = peripheral
+        .write(&characteristic, data, WriteType::WithoutResponse)
+        .await;
     time::sleep(Duration::from_secs(1)).await;
-    peripheral.disconnect().await.map_err(Error::Btle)?;
+    let disconnected = peripheral.disconnect().await;
+
+    written.map_err(Error::Btle)?;
+    disconnected.map_err(Error::Btle)?;
 
     Ok(())
 }
@@ -709,3 +818,22 @@ pub fn v2_channel_name(value: u8) -> String {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, address_level_failure};
+
+    #[test]
+    fn address_level_failure_only_for_a_lost_peripheral() {
+        // the stack lost the address, or dropped the link while connecting: a scan can fix these
+        assert!(address_level_failure(&Error::Btle(btleplug::Error::DeviceNotFound)));
+        assert!(address_level_failure(&Error::Btle(btleplug::Error::NotConnected)));
+
+        // the device answered and refused, or the command was wrong: retrying the same way will not help
+        assert!(!address_level_failure(&Error::Btle(btleplug::Error::PermissionDenied)));
+        assert!(!address_level_failure(&Error::Message(
+            "Characteristic not found: 0000cb01-0000-1000-8000-00805f9b34fb".into()
+        )));
+        assert!(!address_level_failure(&Error::InvalidState("x".into())));
+    }
+}
